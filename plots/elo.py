@@ -23,125 +23,24 @@ in the sidebar.
 
 from __future__ import annotations
 
-import math
-import re
-
-import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
-from scipy.special import expit, log_expit
 
 from benchopt import BasePlot
 
+from benchmark_utils.elo_utils import (
+    ELO_ANCHOR,
+    N_BOOTSTRAP,
+    build_task_aware_pivot as _build_task_aware_pivot,
+    elo_table as _elo_table,
+)
 
-# Chess / Chatbot Arena / TabArena convention: 400-Elo gap = 91% win rate
-ELO_SCALE = 400.0 / math.log(10)
-ELO_ANCHOR = 1000.0  # mean Elo across solvers
-N_BOOTSTRAP = 200
 EPS = 1e-9
-
-
-def _short(name: str) -> str:
-    return re.sub(r"\[.*?\]$", "", str(name)).strip()
-
-
-def _pairwise_wins(mat: np.ndarray) -> np.ndarray:
-    """Vectorised pairwise-wins tally.
-
-    Parameters
-    ----------
-    mat : (k, N) array, lower-is-better metric values.
-
-    Returns
-    -------
-    W : (k, k) float array. W[i, j] = # datasets where solver i beats j,
-        with ties counted as 0.5 for each side. Diagonal is zero.
-    """
-    diff = mat[:, None, :] - mat[None, :, :]   # (k, k, N): mat[i] - mat[j]
-    wins = (diff < 0).sum(axis=-1).astype(np.float64)
-    ties = (diff == 0).sum(axis=-1).astype(np.float64) * 0.5
-    W = wins + ties
-    np.fill_diagonal(W, 0.0)
-    return W
-
-
-def _fit_bt(W: np.ndarray) -> np.ndarray:
-    """Fit Bradley-Terry log-ratings by maximum likelihood.
-
-    The BT log-likelihood of observed wins W is
-        sum_{i,j} W[i,j] * log sigmoid(r_i - r_j).
-    Location is unidentified, so we anchor at sum(r) = 0 after the fit.
-    """
-    k = W.shape[0]
-
-    def nll(r):
-        diff = r[:, None] - r[None, :]
-        # log_expit is numerically stable for all inputs (no overflow).
-        return -float((W * log_expit(diff)).sum())
-
-    def grad(r):
-        diff = r[:, None] - r[None, :]
-        # d/dr_i log sigmoid(r_i - r_j) = sigmoid(r_j - r_i)
-        p = expit(-diff)        # (k, k): expected loss probability of i vs j
-        # gradient of -nll w.r.t r_i = sum_j W[i,j] * (1 - p_win[i,j])
-        #                            - sum_j W[j,i] * p_win[j,i]
-        # where p_win[i,j] = sigmoid(r_i - r_j) = 1 - p[i,j]
-        g = (W * p).sum(axis=1) - (W.T * (1 - p.T)).sum(axis=1)
-        return -g  # because we're minimizing nll
-
-    r0 = np.zeros(k)
-    res = minimize(nll, r0, jac=grad, method="L-BFGS-B",
-                   options={"maxiter": 500, "ftol": 1e-9})
-    r = res.x - res.x.mean()
-    return r
-
-
-def _elo_table(mat: pd.DataFrame, n_boot: int = N_BOOTSTRAP,
-               seed: int = 0) -> pd.DataFrame:
-    """Compute per-solver Elo + 95% bootstrap CI.
-
-    Returns a DataFrame sorted by Elo descending with columns:
-        solver, elo, ci_low, ci_high, games
-    """
-    arr = mat.to_numpy(dtype=np.float64)
-    k, n = arr.shape
-    solvers = list(mat.index)
-
-    # Point estimate on the full data
-    r_full = _fit_bt(_pairwise_wins(arr))
-    elo_full = r_full * ELO_SCALE + ELO_ANCHOR
-
-    # Bootstrap CI by resampling datasets with replacement
-    rng = np.random.default_rng(seed)
-    boots = np.zeros((n_boot, k))
-    for b in range(n_boot):
-        idx = rng.integers(0, n, size=n)
-        r_b = _fit_bt(_pairwise_wins(arr[:, idx]))
-        boots[b] = r_b * ELO_SCALE + ELO_ANCHOR
-
-    ci_low = np.percentile(boots, 2.5, axis=0)
-    ci_high = np.percentile(boots, 97.5, axis=0)
-
-    # Games per solver: each solver plays (k-1) opponents on each of n datasets
-    games = np.full(k, (k - 1) * n, dtype=np.int64)
-
-    out = pd.DataFrame({
-        "solver": [_short(s) for s in solvers],
-        "elo": elo_full,
-        "ci_low": ci_low,
-        "ci_high": ci_high,
-        "games": games,
-    }).sort_values("elo", ascending=False).reset_index(drop=True)
-    return out
 
 
 # ---------------------------------------------------------------------------
 # Cell-level HTML helpers
 # ---------------------------------------------------------------------------
 
-# Tailwind-ish colours readable on white: amber-600 for the low bound,
-# emerald-600 for the high bound. The user asked specifically for yellow/green;
-# these are the darkest defensible shades that remain legible.
 _LOW_COLOUR = "#ca8a04"
 _HIGH_COLOUR = "#16a34a"
 
@@ -225,23 +124,13 @@ class Plot(BasePlot):
 
     name = "Elo"
     type = "table"
-    options = {
-        "objective_column": ...,
-    }
+    options = {}
 
-    def plot(self, df, objective_column):
-        pivot = df.pivot_table(
-            index="solver_name",
-            columns="dataset_name",
-            values=objective_column,
-            aggfunc="mean",
-        )
-        # Strict clean: drop datasets where any solver is NaN (Elo needs
-        # complete games), then drop all-tied datasets (variance == 0).
-        pivot = pivot.loc[:, pivot.notna().all(axis=0)]
-        if pivot.shape[1] > 0:
-            var = pivot.var(axis=0, skipna=False)
-            pivot = pivot.loc[:, var > 0]
+    def _get_pivot(self, df: pd.DataFrame) -> pd.DataFrame:
+        return _build_task_aware_pivot(df)
+
+    def plot(self, df):
+        pivot = self._get_pivot(df)
 
         k, n = pivot.shape
         if k < 2 or n < 2:
@@ -263,12 +152,13 @@ class Plot(BasePlot):
             ])
         return rows
 
-    def get_metadata(self, df, objective_column):
+    def get_metadata(self, df):
         return {
             "title": (
-                f"Elo leaderboard — {objective_column} "
-                f"(lower better, bootstrap N={N_BOOTSTRAP}, mean anchored at "
-                f"{ELO_ANCHOR:.0f}). Click any column header to sort."
+                "Elo leaderboard — task-aware "
+                "(forecasting→wql, classification→balanced_accuracy, anomaly→auc_pr), "
+                f"bootstrap N={N_BOOTSTRAP}, mean anchored at {ELO_ANCHOR:.0f}. "
+                "Click any column header to sort."
             ),
             "columns": ["Solver", "Elo", "Games"],
         }
